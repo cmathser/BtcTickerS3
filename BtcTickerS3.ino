@@ -1,0 +1,131 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include "config.h"
+#include "display_driver.h"
+#include "storage.h"
+#include "buttons.h"
+#include "market_data.h"
+#include "portal.h"
+#include "ui_renderer.h"
+
+AppConfig         g_config;
+MarketData        g_market;
+SemaphoreHandle_t g_marketMutex     = nullptr;
+volatile bool     g_portalMode      = false;
+volatile bool     g_klineRefreshReq = false;
+volatile bool     g_sourceSwitchReq = false;
+volatile bool     g_tzRefreshReq    = false;
+
+static ButtonManager s_buttons;
+static MarketData    s_uiSnap;
+static uint32_t      s_lastFrameMs = 0;
+
+static void handleButtons() {
+  ButtonEvent evt = s_buttons.poll();
+  if (evt == BTN_NONE) return;
+
+  if (evt == BTN1_SHORT) {
+    if (Portal::isApRunning()) return;
+    g_config.viewMode = (ViewMode)((g_config.viewMode + 1) % VIEW_COUNT);
+    char msg[32];
+    snprintf(msg, sizeof(msg), "VIEW: %s", viewLabel(g_config.viewMode));
+    UiRenderer::showToast(msg);
+  } else if (evt == BTN1_LONG) {
+    if (Portal::isApRunning()) {
+      if (!g_config.wifiSsid.isEmpty()) {
+        Portal::stopApPortalAndResumeSta();
+        UiRenderer::showToast("RESUMING WI-FI");
+      }
+    } else {
+      Portal::startApPortal();
+      UiRenderer::showToast("AP SETUP MODE");
+    }
+  } else if (evt == BTN2_SHORT) {
+    if (Portal::isApRunning()) return;
+    if (g_config.viewMode == VIEW_KLINE) {
+      g_config.klineInterval = (KlineInterval)((g_config.klineInterval + 1) % TF_COUNT);
+      if (!MarketEngine::isKlineCached(g_config.klineInterval)) {
+        g_klineRefreshReq = true;
+      }
+      char msg[32];
+      snprintf(msg, sizeof(msg), "KLINE: %s", intervalLabel(g_config.klineInterval));
+      UiRenderer::showToast(msg);
+    } else {
+      static const uint8_t kSteps[] = {100, 70, 40, 15};
+      uint8_t nextB = kSteps[0];
+      for (size_t i = 0; i < sizeof(kSteps); ++i) {
+        if (g_config.brightness > kSteps[i]) {
+          nextB = kSteps[i];
+          break;
+        }
+      }
+      g_config.brightness = nextB;
+      applyBrightness(g_config.brightness);
+      Storage::saveConfig(g_config);
+      char msg[32];
+      snprintf(msg, sizeof(msg), "BRIGHTNESS %u%%", g_config.brightness);
+      UiRenderer::showToast(msg);
+    }
+  } else if (evt == BTN2_LONG) {
+    g_config.rotation = (g_config.rotation == 3) ? 1 : 3;
+    tft.setRotation(g_config.rotation);
+    Storage::saveConfig(g_config);
+    UiRenderer::showToast(g_config.rotation == 3 ? "USB LEFT" : "USB RIGHT (180)");
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(250);
+  Serial.println("\n=== LILYGO T-Display-S3 BTC Ticker ===");
+  Serial.printf("[SYS] Chip: %s Rev %d | Heap: %u | PSRAM: %u\n",
+                ESP.getChipModel(), ESP.getChipRevision(),
+                ESP.getFreeHeap(), ESP.getPsramSize());
+
+  g_marketMutex = xSemaphoreCreateMutex();
+  Storage::loadConfig(g_config);
+  s_buttons.begin();
+
+  initDisplay(g_config.rotation, g_config.brightness);
+  for (uint8_t i = 0; i < 4; ++i) {
+    UiRenderer::renderBootSplash(i);
+    delay(160);
+  }
+
+  // Allow holding IO0 during boot splash to force Captive Portal setup
+  if (digitalRead(PIN_BTN_LEFT) == LOW || g_config.wifiSsid.isEmpty()) {
+    Portal::startApPortal();
+  }
+
+  MarketEngine::startNetworkTask();
+}
+
+void loop() {
+  handleButtons();
+  Portal::tick();
+
+  if (!Portal::isApRunning()) {
+    Portal::ensureLanServerStarted();
+
+    char ipBuf[24];
+    if (MarketEngine::consumeWifiConnectedToast(ipBuf, sizeof(ipBuf))) {
+      char msg[40];
+      snprintf(msg, sizeof(msg), "WEB: %s", ipBuf);
+      UiRenderer::showToast(msg, 2800);
+    }
+  }
+
+  String webToast = Portal::consumeToast();
+  if (!webToast.isEmpty()) {
+    UiRenderer::showToast(webToast.c_str());
+  }
+
+  uint32_t now = millis();
+  if ((now - s_lastFrameMs) >= 50) {  // ~20 FPS smooth sprite refresh
+    s_lastFrameMs = now;
+    MarketEngine::copyMarketSnapshot(s_uiSnap, g_config.klineInterval);
+    UiRenderer::renderActiveView(s_uiSnap, g_config, Portal::isApRunning());
+  }
+
+  delay(5);
+}
