@@ -31,6 +31,15 @@ struct CandleSeries {
   bool     valid     = false;
 };
 
+struct Trend24hSeries {
+  double   closes[MAX_CANDLES];
+  uint8_t  count     = 0;
+  uint32_t fetchedMs = 0;
+  bool     valid     = false;
+};
+
+constexpr uint32_t TREND_24H_TTL_MS = 120000UL;  // 2 minutes
+
 static WebSocketsClient s_ws;
 static ActiveFeed       s_currentFeed               = FEED_BINANCE;
 static bool             s_wsStarted                 = false;
@@ -45,6 +54,8 @@ static bool             s_wifiToastPending          = false;
 static char             s_wifiIpStr[24]             = "";
 static CandleSeries     s_klineCache[TF_COUNT];
 static uint32_t         s_lastTfAttemptMs[TF_COUNT] = {0, 0, 0, 0};
+static Trend24hSeries   s_trend24h;
+static uint32_t         s_lastTrend24hAttemptMs     = 0;
 
 inline uint32_t klineTtlMs(KlineInterval tf) {
   return (tf == TF_1D) ? 300000UL : 900000UL;  // 5m for 1D, 15m for 1W/1M/1Y
@@ -61,6 +72,12 @@ inline void copyMarketSnapshot(MarketData& out, KlineInterval desiredTf) {
     } else {
       out.candleCount = 0;
       out.candleTf    = desiredTf;
+    }
+    if (s_trend24h.valid && s_trend24h.count > 0) {
+      memcpy(out.trend24h, s_trend24h.closes, sizeof(double) * s_trend24h.count);
+      out.trend24hCount = s_trend24h.count;
+    } else {
+      out.trend24hCount = 0;
     }
     xSemaphoreGive(g_marketMutex);
   }
@@ -140,6 +157,9 @@ static void updateTickerLocked(double price, double open24, double high24, doubl
         if (price > last.high) last.high = price;
         if (price < last.low)  last.low  = price;
       }
+    }
+    if (s_trend24h.valid && s_trend24h.count > 0) {
+      s_trend24h.closes[s_trend24h.count - 1] = price;
     }
 
     xSemaphoreGive(g_marketMutex);
@@ -349,6 +369,67 @@ static bool fetchKlinesWithFallback(ActiveFeed primary, KlineInterval tf) {
   return false;
 }
 
+static bool fetchTrend24h(ActiveFeed feed) {
+  JsonDocument doc;
+  double temp[MAX_CANDLES];
+  uint8_t count = 0;
+
+  if (feed == FEED_BINANCE) {
+    char url[128];
+    snprintf(url, sizeof(url),
+             "https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=30m&limit=%u",
+             MAX_CANDLES);
+    if (!httpsGetJson(url, doc)) return false;
+
+    JsonArray rows = doc.as<JsonArray>();
+    if (rows.isNull() || rows.size() == 0) return false;
+    for (JsonArray row : rows) {
+      if (count >= MAX_CANDLES) break;
+      double c = atof(row[4] | "0");
+      if (c > 0.0) temp[count++] = c;
+    }
+  } else {
+    char url[128];
+    snprintf(url, sizeof(url),
+             "https://www.okx.com/api/v5/market/candles?instId=BTC-USDT&bar=30m&limit=%u",
+             MAX_CANDLES);
+    if (!httpsGetJson(url, doc)) return false;
+
+    JsonArray rows = doc["data"].as<JsonArray>();
+    if (rows.isNull() || rows.size() == 0) return false;
+    int total = min((int)rows.size(), (int)MAX_CANDLES);
+    for (int i = total - 1; i >= 0; --i) {
+      JsonArray row = rows[i];
+      double c = atof(row[4] | "0");
+      if (c > 0.0) temp[count++] = c;
+    }
+  }
+
+  if (count < 2) return false;
+  if (xSemaphoreTake(g_marketMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    memcpy(s_trend24h.closes, temp, sizeof(double) * count);
+    s_trend24h.count     = count;
+    s_trend24h.fetchedMs = millis();
+    s_trend24h.valid     = true;
+    if (g_market.hasData && g_market.price > 0.0) {
+      s_trend24h.closes[count - 1] = g_market.price;
+    }
+    xSemaphoreGive(g_marketMutex);
+  }
+  Serial.printf("[TREND] Cached %u pts (24H, %s) heap=%u\n",
+                count, feed == FEED_BINANCE ? "BN" : "OKX", ESP.getFreeHeap());
+  return true;
+}
+
+static bool fetchTrend24hWithFallback(ActiveFeed primary) {
+  if (fetchTrend24h(primary)) return true;
+  if (g_config.exchangePref == EXCH_AUTO) {
+    ActiveFeed alt = (primary == FEED_BINANCE) ? FEED_OKX : FEED_BINANCE;
+    return fetchTrend24h(alt);
+  }
+  return false;
+}
+
 static void onWsEvent(WStype_t type, uint8_t* payload, size_t length) {
   switch (type) {
     case WStype_DISCONNECTED:
@@ -510,6 +591,7 @@ static void networkTask(void* /*param*/) {
         for (uint8_t i = 0; i < TF_COUNT; ++i) {
           s_klineCache[i].fetchedMs = 0;  // Keep stale bars visible until refreshed
         }
+        s_trend24h.fetchedMs = 0;
         xSemaphoreGive(g_marketMutex);
       }
       ActiveFeed nextFeed = resolvePreferredFeed();
@@ -563,33 +645,44 @@ static void networkTask(void* /*param*/) {
       }
     }
 
-    // Paced background prefetch & TTL refresh across all 4 timeframes
+    // Paced background prefetch & TTL refresh (24H intraday trend first, then 1D/1W/1M/1Y)
     if (s_lastAnyKlineMs == 0 || (now - s_lastAnyKlineMs) > 1200) {
-      KlineInterval order[TF_COUNT] = {
-        g_config.klineInterval, TF_1D, TF_1W, TF_1M
-      };
-      // Ensure TF_1Y is included cleanly even when active tf != TF_1Y
-      KlineInterval allTfs[TF_COUNT] = {TF_1D, TF_1W, TF_1M, TF_1Y};
-      int targetIdx = -1;
-      // Check active timeframe first, then all remaining slots
-      for (uint8_t pass = 0; pass < TF_COUNT + 1; ++pass) {
-        uint8_t idx = (pass == 0) ? (uint8_t)order[0] : (uint8_t)allTfs[pass - 1];
-        if (idx >= TF_COUNT) continue;
-        bool need = false;
-        if (xSemaphoreTake(g_marketMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-          const CandleSeries& slot = s_klineCache[idx];
-          need = !slot.valid || ((now - slot.fetchedMs) > klineTtlMs((KlineInterval)idx));
-          xSemaphoreGive(g_marketMutex);
-        }
-        if (need && (s_lastTfAttemptMs[idx] == 0 || (now - s_lastTfAttemptMs[idx]) > 6000)) {
-          targetIdx = idx;
-          break;
-        }
+      bool needTrend24h = false;
+      if (xSemaphoreTake(g_marketMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        needTrend24h = !s_trend24h.valid || ((now - s_trend24h.fetchedMs) > TREND_24H_TTL_MS);
+        xSemaphoreGive(g_marketMutex);
       }
-      if (targetIdx >= 0) {
-        s_lastTfAttemptMs[targetIdx] = now;
-        fetchKlinesWithFallback(s_currentFeed, (KlineInterval)targetIdx);
+      if (needTrend24h && (s_lastTrend24hAttemptMs == 0 || (now - s_lastTrend24hAttemptMs) > 6000)) {
+        s_lastTrend24hAttemptMs = now;
+        fetchTrend24hWithFallback(s_currentFeed);
         s_lastAnyKlineMs = millis();
+      } else {
+        KlineInterval order[TF_COUNT] = {
+          g_config.klineInterval, TF_1D, TF_1W, TF_1M
+        };
+        // Ensure TF_1Y is included cleanly even when active tf != TF_1Y
+        KlineInterval allTfs[TF_COUNT] = {TF_1D, TF_1W, TF_1M, TF_1Y};
+        int targetIdx = -1;
+        // Check active timeframe first, then all remaining slots
+        for (uint8_t pass = 0; pass < TF_COUNT + 1; ++pass) {
+          uint8_t idx = (pass == 0) ? (uint8_t)order[0] : (uint8_t)allTfs[pass - 1];
+          if (idx >= TF_COUNT) continue;
+          bool need = false;
+          if (xSemaphoreTake(g_marketMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            const CandleSeries& slot = s_klineCache[idx];
+            need = !slot.valid || ((now - slot.fetchedMs) > klineTtlMs((KlineInterval)idx));
+            xSemaphoreGive(g_marketMutex);
+          }
+          if (need && (s_lastTfAttemptMs[idx] == 0 || (now - s_lastTfAttemptMs[idx]) > 6000)) {
+            targetIdx = idx;
+            break;
+          }
+        }
+        if (targetIdx >= 0) {
+          s_lastTfAttemptMs[targetIdx] = now;
+          fetchKlinesWithFallback(s_currentFeed, (KlineInterval)targetIdx);
+          s_lastAnyKlineMs = millis();
+        }
       }
     }
 

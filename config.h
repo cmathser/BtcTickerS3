@@ -106,7 +106,7 @@ struct AppConfig {
   ExchangePref  exchangePref  = EXCH_AUTO;
   ViewMode      viewMode      = VIEW_MINIMAL;
   KlineInterval klineInterval = TF_1D;
-  uint8_t       brightness    = 85;   // 10..100 %
+  uint8_t       brightness    = 100;  // 10..100 %
   uint8_t       rotation      = 3;    // 3 = USB right, 1 = USB left
   int8_t        tzOffsetHours = 8;    // UTC+8
 };
@@ -137,6 +137,8 @@ struct MarketData {
   Candle        candles[MAX_CANDLES];
   uint8_t       candleCount   = 0;
   KlineInterval candleTf      = TF_1D;
+  double        trend24h[MAX_CANDLES];
+  uint8_t       trend24hCount = 0;
 };
 
 // ============================================================================

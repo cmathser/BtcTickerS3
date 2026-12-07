@@ -20,7 +20,7 @@ inline void loadConfig(AppConfig& cfg) {
   cfg.exchangePref  = (ExchangePref)constrain(prefs.getUChar("exch", EXCH_AUTO), 0, 2);
   cfg.viewMode      = VIEW_MINIMAL;
   cfg.klineInterval = TF_1D;
-  cfg.brightness    = constrain(prefs.getUChar("bright", 85), 10, 100);
+  cfg.brightness    = constrain(prefs.getUChar("bright", 100), 10, 100);
   uint8_t rot       = prefs.getUChar("rot", 3);
   cfg.rotation      = (rot == 1 || rot == 3) ? rot : 3;
   cfg.tzOffsetHours = constrain(prefs.getChar("tz", 8), -12, 14);

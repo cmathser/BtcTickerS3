@@ -27,6 +27,12 @@ static void handleButtons() {
   if (evt == BTN1_SHORT) {
     if (Portal::isApRunning()) return;
     g_config.viewMode = (ViewMode)((g_config.viewMode + 1) % VIEW_COUNT);
+    if (g_config.viewMode == VIEW_KLINE) {
+      g_config.klineInterval = TF_1D;
+      if (!MarketEngine::isKlineCached(TF_1D)) {
+        g_klineRefreshReq = true;
+      }
+    }
     char msg[32];
     snprintf(msg, sizeof(msg), "VIEW: %s", viewLabel(g_config.viewMode));
     UiRenderer::showToast(msg);

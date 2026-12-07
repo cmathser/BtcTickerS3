@@ -360,12 +360,13 @@ static void renderDashboard(const MarketData& snap, const AppConfig& cfg) {
   canvas.fillRoundRect(cx, cy, cw, ch, 8, COL_CARD);
   canvas.drawRoundRect(cx, cy, cw, ch, 8, COL_BORDER);
 
-  if (snap.candleCount >= 2) {
-    double minP = snap.candles[0].close;
-    double maxP = snap.candles[0].close;
-    for (uint8_t i = 1; i < snap.candleCount; ++i) {
-      if (snap.candles[i].close < minP) minP = snap.candles[i].close;
-      if (snap.candles[i].close > maxP) maxP = snap.candles[i].close;
+  if (snap.trend24hCount >= 2) {
+    double refPrice = (snap.open24h > 0.0) ? snap.open24h : snap.trend24h[0];
+    double minP = refPrice;
+    double maxP = refPrice;
+    for (uint8_t i = 0; i < snap.trend24hCount; ++i) {
+      if (snap.trend24h[i] < minP) minP = snap.trend24h[i];
+      if (snap.trend24h[i] > maxP) maxP = snap.trend24h[i];
     }
     double span = maxP - minP;
     if (span < 1.0) span = 1.0;
@@ -379,18 +380,19 @@ static void renderDashboard(const MarketData& snap, const AppConfig& cfg) {
     const int gh = ch - 12;
     const int baseLineY = gy + gh;
 
-    // Dashed first-close reference line
-    int refY = gy + gh - (int)(((snap.candles[0].close - minP) / span) * gh);
+    // Dashed 24h open reference line
+    int refY = gy + gh - (int)(((refPrice - minP) / span) * gh);
     refY = constrain(refY, gy, baseLineY);
     for (int dx = gx; dx < gx + gw; dx += 6) {
       canvas.drawFastHLine(dx, refY, 3, COL_BORDER);
     }
 
     int prevX = gx;
-    int prevY = refY;
-    for (uint8_t i = 1; i < snap.candleCount; ++i) {
-      int px = gx + (i * gw) / (snap.candleCount - 1);
-      int py = gy + gh - (int)(((snap.candles[i].close - minP) / span) * gh);
+    int prevY = gy + gh - (int)(((snap.trend24h[0] - minP) / span) * gh);
+    prevY = constrain(prevY, gy, baseLineY);
+    for (uint8_t i = 1; i < snap.trend24hCount; ++i) {
+      int px = gx + (i * gw) / (snap.trend24hCount - 1);
+      int py = gy + gh - (int)(((snap.trend24h[i] - minP) / span) * gh);
       py = constrain(py, gy, baseLineY);
 
       // Subtle filled area under sparkline segment
@@ -412,13 +414,16 @@ static void renderDashboard(const MarketData& snap, const AppConfig& cfg) {
     canvas.fillCircle(prevX, prevY, 3, COL_TEXT);
     canvas.drawCircle(prevX, prevY, 4, trendCol);
 
-    // Subtle timeframe tag
+    // Fixed 24H intraday trend tag
     canvas.setFont(&fonts::Font0);
     canvas.setTextDatum(TL_DATUM);
     canvas.setTextColor(COL_MUTED, COL_CARD);
-    char tfTag[16];
-    snprintf(tfTag, sizeof(tfTag), "%s TREND", intervalLabel(snap.candleTf));
-    canvas.drawString(tfTag, cx + 6, cy + 4);
+    canvas.drawString("24H TREND", cx + 6, cy + 4);
+  } else {
+    canvas.setFont(&fonts::Font2);
+    canvas.setTextDatum(MC_DATUM);
+    canvas.setTextColor(COL_MUTED, COL_CARD);
+    canvas.drawString("Loading 24H...", cx + cw / 2, cy + ch / 2);
   }
 
   // Bottom 24h Metrics (High / Low / Vol)

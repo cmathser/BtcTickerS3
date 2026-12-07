@@ -14,7 +14,7 @@ A real-time Bitcoin (`BTC/USDT`) desktop ticker gadget running on the **LILYGO T
 - **Low-Latency Real-Time Feed with Auto Failover**: Subscribes to live SSL WebSocket streams from `Binance Vision` (primary) and `OKX` (automatic failover), backed by HTTPS REST fallback polling so the display stays live and never freezes.
 - **Three Desktop Views** (short-press left button to cycle):
   1. **Minimalist Desk Clock (Boot Default)**: Date, second-accurate NTP clock, ultra-large centered BTC price, 24h change badge, and 24h range slider bar.
-  2. **Refined Market Dashboard**: Hero live price (with tick-flash highlight), 24h change badge, area sparkline chart, and 24h High / Low / Volume metrics.
+  2. **Refined Market Dashboard**: Hero live price (with tick-flash highlight), 24h change badge, fixed 24-hour intraday area sparkline (`30m × 48`), and 24h High / Low / Volume metrics.
   3. **Pro K-Line Candlestick Chart**: OHLC candlesticks, MA7 moving average, bottom volume histogram, right-axis price ticks, and dashed live price line. Starts on `1D` and cycles **`1D / 1W / 1M / 1Y`** (daily / weekly / monthly / yearly, where `1Y` aggregates historical monthly candles by calendar year).
 - **4-Timeframe RAM Cache & Background Prefetch**: Connects the live WebSocket immediately after Wi-Fi joins, silently prefetches all four timeframes (`1D`, `1W`, `1M`, `1Y`) in the background, and live-patches the latest candle across all cached timeframes on every tick for instant, zero-latency switching.
 - **Configurable Color Convention**: Defaults to **Red-Up / Green-Down** (Chinese market style) and can be switched to **Green-Up / Red-Down** (international style) in the Web UI.
