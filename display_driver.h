@@ -6,7 +6,6 @@
 class LGFX : public lgfx::LGFX_Device {
   lgfx::Panel_ST7789  _panel_instance;
   lgfx::Bus_Parallel8 _bus_instance;
-  lgfx::Light_PWM     _light_instance;
 
 public:
   LGFX() {
@@ -51,16 +50,6 @@ public:
       _panel_instance.config(cfg);
     }
 
-    {
-      auto cfg = _light_instance.config();
-      cfg.pin_bl      = PIN_LCD_BL;
-      cfg.invert      = false;
-      cfg.freq        = 44100;
-      cfg.pwm_channel = 7;
-      _light_instance.config(cfg);
-      _panel_instance.setLight(&_light_instance);
-    }
-
     setPanel(&_panel_instance);
   }
 };
@@ -68,10 +57,43 @@ public:
 inline LGFX tft;
 inline LGFX_Sprite canvas(&tft);
 
+static uint8_t      s_blLevel = 0;
+static portMUX_TYPE s_blMux   = portMUX_INITIALIZER_UNLOCKED;
+
+// T-Display-S3 uses an AW9364 1-wire 16-level pulse-dimming IC on GPIO 38
+inline void setBacklightLevel(uint8_t value) {
+  if (value > 16) value = 16;
+  if (value == 0) {
+    digitalWrite(PIN_LCD_BL, LOW);
+    delay(3);
+    s_blLevel = 0;
+    return;
+  }
+  if (s_blLevel == 0) {
+    digitalWrite(PIN_LCD_BL, HIGH);
+    delayMicroseconds(35);
+    s_blLevel = 16;
+  }
+  int from = 16 - s_blLevel;
+  int to   = 16 - value;
+  int num  = (16 + to - from) % 16;
+  if (num > 0) {
+    portENTER_CRITICAL(&s_blMux);
+    for (int i = 0; i < num; ++i) {
+      digitalWrite(PIN_LCD_BL, LOW);
+      delayMicroseconds(2);
+      digitalWrite(PIN_LCD_BL, HIGH);
+      delayMicroseconds(2);
+    }
+    portEXIT_CRITICAL(&s_blMux);
+  }
+  s_blLevel = value;
+}
+
 inline void applyBrightness(uint8_t pct) {
   uint8_t clamped = constrain(pct, 10, 100);
-  uint8_t pwm = map(clamped, 10, 100, 26, 255);
-  tft.setBrightness(pwm);
+  uint8_t targetLevel = (uint8_t)constrain((int)(1 + ((clamped - 10) * 15 + 45) / 90), 1, 16);
+  setBacklightLevel(targetLevel);
 }
 
 inline bool initDisplay(uint8_t rotation, uint8_t brightnessPct) {
@@ -80,6 +102,12 @@ inline bool initDisplay(uint8_t rotation, uint8_t brightnessPct) {
   digitalWrite(PIN_LCD_POWER_ON, HIGH);
   delay(20);
 
+  // Reset AW9364 backlight IC into a known off state before initializing panel
+  pinMode(PIN_LCD_BL, OUTPUT);
+  digitalWrite(PIN_LCD_BL, LOW);
+  delay(3);
+  s_blLevel = 0;
+
   if (!tft.init()) {
     Serial.println("[DISP] tft.init() failed!");
     return false;
@@ -87,7 +115,6 @@ inline bool initDisplay(uint8_t rotation, uint8_t brightnessPct) {
 
   tft.setRotation(rotation);
   tft.fillScreen(COL_BG);
-  applyBrightness(brightnessPct);
 
   canvas.setColorDepth(16);
   canvas.setPsram(true);
@@ -97,6 +124,8 @@ inline bool initDisplay(uint8_t rotation, uint8_t brightnessPct) {
     canvas.setPsram(false);
     ok = canvas.createSprite(SCREEN_W, SCREEN_H);
   }
+
+  applyBrightness(brightnessPct);
 
   Serial.printf("[DISP] Ready %dx%d rot=%u sprite=%s\n",
                 tft.width(), tft.height(), rotation, ok ? "OK" : "FAIL");

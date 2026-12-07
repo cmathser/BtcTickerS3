@@ -51,6 +51,13 @@ inline void saveConfig(const AppConfig& cfg) {
   prefs.end();
 }
 
+inline void saveBrightness(uint8_t brightness) {
+  Preferences prefs;
+  if (!prefs.begin(NVS_NS, false)) return;
+  prefs.putUChar("bright", brightness);
+  prefs.end();
+}
+
 inline void clearWifiConfig(AppConfig& cfg) {
   cfg.wifiSsid = "";
   cfg.wifiPass = "";

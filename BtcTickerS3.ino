@@ -18,11 +18,14 @@ volatile bool     g_tzRefreshReq    = false;
 
 static ButtonManager s_buttons;
 static MarketData    s_uiSnap;
-static uint32_t      s_lastFrameMs = 0;
+static uint32_t      s_lastFrameMs    = 0;
+static bool          s_forceRedraw    = false;
+static uint32_t      s_brightSaveAtMs = 0;
 
 static void handleButtons() {
   ButtonEvent evt = s_buttons.poll();
   if (evt == BTN_NONE) return;
+  s_forceRedraw = true;
 
   if (evt == BTN1_SHORT) {
     if (Portal::isApRunning()) return;
@@ -66,11 +69,11 @@ static void handleButtons() {
         }
       }
       g_config.brightness = nextB;
-      applyBrightness(g_config.brightness);
-      Storage::saveConfig(g_config);
       char msg[32];
       snprintf(msg, sizeof(msg), "BRIGHTNESS %u%%", g_config.brightness);
       UiRenderer::showToast(msg);
+      applyBrightness(g_config.brightness);
+      s_brightSaveAtMs = millis() + 1000;
     }
   } else if (evt == BTN2_LONG) {
     g_config.rotation = (g_config.rotation == 3) ? 1 : 3;
@@ -82,6 +85,7 @@ static void handleButtons() {
 
 void setup() {
   Serial.begin(115200);
+  Serial.setTxTimeoutMs(0);  // Prevent HWCDC 2s blocking when USB host is not reading serial
   delay(250);
   Serial.println("\n=== LILYGO T-Display-S3 BTC Ticker ===");
   Serial.printf("[SYS] Chip: %s Rev %d | Heap: %u | PSRAM: %u\n",
@@ -127,10 +131,16 @@ void loop() {
   }
 
   uint32_t now = millis();
-  if ((now - s_lastFrameMs) >= 50) {  // ~20 FPS smooth sprite refresh
+  if (s_forceRedraw || (now - s_lastFrameMs) >= 50) {  // Immediate on input or ~20 FPS
+    s_forceRedraw = false;
     s_lastFrameMs = now;
     MarketEngine::copyMarketSnapshot(s_uiSnap, g_config.klineInterval);
     UiRenderer::renderActiveView(s_uiSnap, g_config, Portal::isApRunning());
+  }
+
+  if (s_brightSaveAtMs != 0 && (int32_t)(millis() - s_brightSaveAtMs) >= 0) {
+    s_brightSaveAtMs = 0;
+    Storage::saveBrightness(g_config.brightness);
   }
 
   delay(5);
