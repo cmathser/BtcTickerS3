@@ -4,6 +4,7 @@
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
+#include <esp_timer.h>
 #include "config.h"
 #include "storage.h"
 #include "display_driver.h"
@@ -57,7 +58,7 @@ static String buildConfigPage() {
   }
 
   String page;
-  page.reserve(5200);
+  page.reserve(6200);
   page += F(
     "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='UTF-8'>"
     "<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1'>"
@@ -69,6 +70,9 @@ static String buildConfigPage() {
     "font-weight:800;font-size:18px;display:flex;align-items:center;justify-content:center}"
     "h1{margin:0;font-size:18px}.sub{font-size:12px;color:#848E9C;margin-top:2px}"
     ".card{background:#161A21;border:1px solid #2B3139;border-radius:14px;padding:16px;margin-bottom:14px}"
+    ".diag-title{font-size:12px;color:#848E9C;margin-bottom:10px;font-weight:600;letter-spacing:.3px}"
+    ".diag-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px 12px;font-size:12px}"
+    ".diag-k{color:#848E9C;display:block;font-size:11px}.diag-v{color:#EAECEF;font-weight:600}"
     "label{display:block;font-size:13px;color:#B7BDC6;margin:12px 0 6px}"
     "label:first-child{margin-top:0}"
     "input[type=text],input[type=password],select{width:100%;padding:11px 12px;border-radius:10px;"
@@ -93,8 +97,32 @@ static String buildConfigPage() {
     "<div class='sub'>"
   );
   page += htmlEscape(statusLine);
+  uint64_t upSec = (uint64_t)(esp_timer_get_time() / 1000000ULL);
+  uint32_t upDays = (uint32_t)(upSec / 86400ULL);
+  uint32_t upH = (uint32_t)((upSec % 86400ULL) / 3600ULL);
+  uint32_t upM = (uint32_t)((upSec % 3600ULL) / 60ULL);
+  uint32_t upS = (uint32_t)(upSec % 60ULL);
+  char upBuf[32];
+  if (upDays > 0) {
+    snprintf(upBuf, sizeof(upBuf), "%ud %02u:%02u:%02u", upDays, upH, upM, upS);
+  } else {
+    snprintf(upBuf, sizeof(upBuf), "%02u:%02u:%02u", upH, upM, upS);
+  }
+  bool wsUp = false;
+  char srcBuf[8] = "---";
+  MarketEngine::getDiagnostics(wsUp, srcBuf, sizeof(srcBuf));
+  String feedStatus = wsUp ? ("WebSocket 实时 (" + String(srcBuf) + ")") : ("REST 轮询 (" + String(srcBuf) + ")");
+  String wifiDiag = (WiFi.status() == WL_CONNECTED) ? (String(WiFi.RSSI()) + " dBm") : "未连接";
+
+  page += F("</div></div></div><div class='card'><div class='diag-title'>系统运行状态</div><div class='diag-grid'>");
+  page += "<div><span class='diag-k'>已运行时长</span><span class='diag-v'>" + String(upBuf) + "</span></div>";
+  page += "<div><span class='diag-k'>上次重启原因</span><span class='diag-v'>" + htmlEscape(resetReasonLabel(esp_reset_reason())) + "</span></div>";
+  page += "<div><span class='diag-k'>内部堆内存 (可用/最低)</span><span class='diag-v'>" + String(ESP.getFreeHeap() / 1024) + " / " + String(ESP.getMinFreeHeap() / 1024) + " KB</span></div>";
+  page += "<div><span class='diag-k'>PSRAM (可用/总计)</span><span class='diag-v'>" + String((unsigned)(getPsramFreeBytes() / 1024)) + " / " + String((unsigned)(getPsramTotalBytes() / 1024)) + " KB</span></div>";
+  page += "<div><span class='diag-k'>Wi-Fi 信号</span><span class='diag-v'>" + htmlEscape(wifiDiag) + "</span></div>";
+  page += "<div><span class='diag-k'>行情通道</span><span class='diag-v'>" + htmlEscape(feedStatus) + "</span></div>";
   page += F(
-    "</div></div></div><form method='POST' action='/save'>"
+    "</div></div><form method='POST' action='/save'>"
     "<div class='card'><label>Wi-Fi 名称 (SSID)</label>"
     "<div class='row'><input type='text' id='ssid' name='ssid' placeholder='输入或扫描 Wi-Fi' value='"
   );

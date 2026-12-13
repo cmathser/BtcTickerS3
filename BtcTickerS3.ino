@@ -88,9 +88,10 @@ void setup() {
   Serial.setTxTimeoutMs(0);  // Prevent HWCDC 2s blocking when USB host is not reading serial
   delay(250);
   Serial.println("\n=== LILYGO T-Display-S3 BTC Ticker ===");
-  Serial.printf("[SYS] Chip: %s Rev %d | Heap: %u | PSRAM: %u\n",
+  Serial.printf("[SYS] Chip: %s Rev %d | Reset: %s | Heap: %u | PSRAM: %u/%u\n",
                 ESP.getChipModel(), ESP.getChipRevision(),
-                ESP.getFreeHeap(), ESP.getPsramSize());
+                resetReasonLabel(esp_reset_reason()),
+                ESP.getFreeHeap(), (unsigned)getPsramFreeBytes(), (unsigned)getPsramTotalBytes());
 
   g_marketMutex = xSemaphoreCreateMutex();
   Storage::loadConfig(g_config);

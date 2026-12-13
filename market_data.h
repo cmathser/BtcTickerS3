@@ -38,7 +38,7 @@ struct Trend24hSeries {
   bool     valid     = false;
 };
 
-constexpr uint32_t TREND_24H_TTL_MS = 120000UL;  // 2 minutes
+constexpr uint32_t TREND_24H_TTL_MS = 300000UL;  // 5 minutes
 
 static WebSocketsClient s_ws;
 static ActiveFeed       s_currentFeed               = FEED_BINANCE;
@@ -58,7 +58,13 @@ static Trend24hSeries   s_trend24h;
 static uint32_t         s_lastTrend24hAttemptMs     = 0;
 
 inline uint32_t klineTtlMs(KlineInterval tf) {
-  return (tf == TF_1D) ? 300000UL : 900000UL;  // 5m for 1D, 15m for 1W/1M/1Y
+  switch (tf) {
+    case TF_1D: return 900000UL;    // 15 minutes
+    case TF_1W: return 3600000UL;   // 1 hour
+    case TF_1M: return 7200000UL;   // 2 hours
+    case TF_1Y: return 21600000UL;  // 6 hours
+    default:    return 900000UL;
+  }
 }
 
 inline void copyMarketSnapshot(MarketData& out, KlineInterval desiredTf) {
@@ -102,6 +108,16 @@ inline bool getLatestPrice(double& outPrice) {
     xSemaphoreGive(g_marketMutex);
   }
   return ok;
+}
+
+inline void getDiagnostics(bool& wsUp, char* srcBuf, size_t srcLen) {
+  wsUp = false;
+  if (srcLen > 0) srcBuf[0] = '\0';
+  if (xSemaphoreTake(g_marketMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+    wsUp = g_market.wsConnected;
+    snprintf(srcBuf, srcLen, "%s", g_market.activeSource);
+    xSemaphoreGive(g_marketMutex);
+  }
 }
 
 inline bool consumeWifiConnectedToast(char* outIp, size_t len) {
@@ -173,6 +189,7 @@ static bool httpsGetJson(const char* url, JsonDocument& doc, const JsonDocument*
   client.setTimeout(10000);
 
   HTTPClient http;
+  http.setReuse(false);
   http.setConnectTimeout(8000);
   http.setTimeout(10000);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
@@ -506,6 +523,7 @@ static ActiveFeed resolvePreferredFeed() {
 static void startWebSocket(ActiveFeed feed) {
   if (s_wsStarted) {
     s_ws.disconnect();
+    vTaskDelay(pdMS_TO_TICKS(80));
   }
   s_currentFeed = feed;
   s_wsFailCount = 0;

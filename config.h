@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 #include <stdint.h>
+#include <esp_system.h>
+#include <esp_heap_caps.h>
 
 // ============================================================================
 // LILYGO T-Display-S3 Hardware Pin Definitions (1.9" 170x320 ST7789 8-bit)
@@ -166,6 +168,24 @@ constexpr uint16_t COL_RED_AREA   = rgb565(45, 18, 24);
 constexpr uint16_t COL_GREEN      = rgb565(14, 203, 129);  // #0ECB81
 constexpr uint16_t COL_GREEN_TINT = rgb565(16, 54, 40);
 constexpr uint16_t COL_GREEN_AREA = rgb565(12, 39, 30);
+
+inline size_t getPsramTotalBytes() { return heap_caps_get_total_size(MALLOC_CAP_SPIRAM); }
+inline size_t getPsramFreeBytes()  { return heap_caps_get_free_size(MALLOC_CAP_SPIRAM); }
+
+inline const char* resetReasonLabel(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:  return "上电启动 (POWERON)";
+    case ESP_RST_EXT:      return "外部按键复位 (EXT)";
+    case ESP_RST_SW:       return "软件重启 (SW)";
+    case ESP_RST_PANIC:    return "异常崩溃 (PANIC)";
+    case ESP_RST_INT_WDT:  return "中断看门狗 (INT_WDT)";
+    case ESP_RST_TASK_WDT: return "任务看门狗 (TASK_WDT)";
+    case ESP_RST_WDT:      return "其他看门狗 (WDT)";
+    case ESP_RST_BROWNOUT: return "供电欠压 (BROWNOUT)";
+    case ESP_RST_USB:      return "USB 触发复位 (USB)";
+    default:               return "其他复位";
+  }
+}
 
 inline uint16_t getUpColor(ColorScheme scheme) {
   return (scheme == COLOR_CN_RED_UP) ? COL_RED : COL_GREEN;

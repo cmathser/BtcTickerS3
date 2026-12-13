@@ -116,9 +116,11 @@ inline bool initDisplay(uint8_t rotation, uint8_t brightnessPct) {
   tft.setRotation(rotation);
   tft.fillScreen(COL_BG);
 
+  uint32_t freePsramBefore = (uint32_t)getPsramFreeBytes();
   canvas.setColorDepth(16);
   canvas.setPsram(true);
   bool ok = canvas.createSprite(SCREEN_W, SCREEN_H);
+  bool usedPsram = ok && (freePsramBefore > (uint32_t)getPsramFreeBytes() + 50000);
   if (!ok) {
     Serial.println("[DISP] PSRAM sprite alloc failed, trying internal RAM...");
     canvas.setPsram(false);
@@ -127,7 +129,8 @@ inline bool initDisplay(uint8_t rotation, uint8_t brightnessPct) {
 
   applyBrightness(brightnessPct);
 
-  Serial.printf("[DISP] Ready %dx%d rot=%u sprite=%s\n",
-                tft.width(), tft.height(), rotation, ok ? "OK" : "FAIL");
+  Serial.printf("[DISP] Ready %dx%d rot=%u sprite=%s (%s) Heap=%u PSRAM=%u\n",
+                tft.width(), tft.height(), rotation, ok ? "OK" : "FAIL",
+                usedPsram ? "PSRAM" : "DRAM", ESP.getFreeHeap(), (unsigned)getPsramFreeBytes());
   return ok;
 }
