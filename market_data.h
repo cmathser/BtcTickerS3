@@ -122,6 +122,18 @@ inline void getDiagnostics(bool& wsUp, char* srcBuf, size_t srcLen) {
   }
 }
 
+inline void getCacheDiagnostics(uint8_t& trendPts, uint8_t klineCounts[TF_COUNT]) {
+  trendPts = 0;
+  for (uint8_t i = 0; i < TF_COUNT; ++i) klineCounts[i] = 0;
+  if (xSemaphoreTake(g_marketMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+    trendPts = s_trend24h.valid ? s_trend24h.count : 0;
+    for (uint8_t i = 0; i < TF_COUNT; ++i) {
+      klineCounts[i] = s_klineCache[i].valid ? s_klineCache[i].count : 0;
+    }
+    xSemaphoreGive(g_marketMutex);
+  }
+}
+
 inline TaskHandle_t getNetworkTaskHandle() {
   return s_netTaskHandle;
 }
@@ -201,12 +213,12 @@ static void updateTickerLocked(double price, double open24, double high24, doubl
 static bool httpsGetJson(const char* url, JsonDocument& doc, const JsonDocument* filter = nullptr) {
   WiFiClientSecure client;
   client.setInsecure();
-  client.setTimeout(10000);
+  client.setTimeout(6000);
 
   HTTPClient http;
   http.setReuse(false);
-  http.setConnectTimeout(8000);
-  http.setTimeout(10000);
+  http.setConnectTimeout(4500);
+  http.setTimeout(6000);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   if (!http.begin(client, url)) {
     Diag::onHttpFail();
@@ -305,19 +317,17 @@ static void appendMonthlyToYearly(Candle* out, uint8_t& count, int& curYear,
 
 static bool fetchKlines(ActiveFeed feed, KlineInterval tf) {
   JsonDocument doc;
-  JsonDocument filter;
   static Candle temp[MAX_CANDLES];
   uint8_t count = 0;
   int curYear = -1;
 
   if (feed == FEED_BINANCE) {
-    for (int i = 0; i < 6; ++i) filter[0][i] = true;
     char url[128];
     uint16_t lim = (tf == TF_1Y) ? 150 : MAX_CANDLES;
     snprintf(url, sizeof(url),
              "https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=%s&limit=%u",
              binanceIntervalParam(tf), lim);
-    if (!httpsGetJson(url, doc, &filter)) return false;
+    if (!httpsGetJson(url, doc)) return false;
 
     JsonArray rows = doc.as<JsonArray>();
     if (rows.isNull() || rows.size() == 0) return false;
@@ -341,13 +351,12 @@ static bool fetchKlines(ActiveFeed feed, KlineInterval tf) {
       }
     }
   } else {
-    for (int i = 0; i < 6; ++i) filter["data"][0][i] = true;
     char url[128];
     uint16_t lim = (tf == TF_1Y) ? 100 : MAX_CANDLES;
     snprintf(url, sizeof(url),
              "https://www.okx.com/api/v5/market/candles?instId=BTC-USDT&bar=%s&limit=%u",
              okxBarLabel(tf), lim);
-    if (!httpsGetJson(url, doc, &filter)) return false;
+    if (!httpsGetJson(url, doc)) return false;
 
     JsonArray rows = doc["data"].as<JsonArray>();
     if (rows.isNull() || rows.size() == 0) return false;
@@ -407,17 +416,15 @@ static bool fetchKlinesWithFallback(ActiveFeed primary, KlineInterval tf) {
 
 static bool fetchTrend24h(ActiveFeed feed) {
   JsonDocument doc;
-  JsonDocument filter;
   double temp[MAX_CANDLES];
   uint8_t count = 0;
 
   if (feed == FEED_BINANCE) {
-    filter[0][4] = true;
     char url[128];
     snprintf(url, sizeof(url),
              "https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=30m&limit=%u",
              MAX_CANDLES);
-    if (!httpsGetJson(url, doc, &filter)) return false;
+    if (!httpsGetJson(url, doc)) return false;
 
     JsonArray rows = doc.as<JsonArray>();
     if (rows.isNull() || rows.size() == 0) return false;
@@ -427,12 +434,11 @@ static bool fetchTrend24h(ActiveFeed feed) {
       if (c > 0.0) temp[count++] = c;
     }
   } else {
-    filter["data"][0][4] = true;
     char url[128];
     snprintf(url, sizeof(url),
              "https://www.okx.com/api/v5/market/candles?instId=BTC-USDT&bar=30m&limit=%u",
              MAX_CANDLES);
-    if (!httpsGetJson(url, doc, &filter)) return false;
+    if (!httpsGetJson(url, doc)) return false;
 
     JsonArray rows = doc["data"].as<JsonArray>();
     if (rows.isNull() || rows.size() == 0) return false;
@@ -707,11 +713,12 @@ static void networkTask(void* /*param*/) {
         needTrend24h = !s_trend24h.valid || ((now - s_trend24h.fetchedMs) > TREND_24H_TTL_MS);
         xSemaphoreGive(g_marketMutex);
       }
-      if (needTrend24h && (s_lastTrend24hAttemptMs == 0 || (now - s_lastTrend24hAttemptMs) > 6000)) {
-        s_lastTrend24hAttemptMs = now;
+      if (needTrend24h && (s_lastTrend24hAttemptMs == 0 || (now - s_lastTrend24hAttemptMs) > 15000)) {
         Diag::setNetStage(Diag::NET_HTTP_TREND);
         fetchTrend24hWithFallback(s_currentFeed);
-        s_lastAnyKlineMs = millis();
+        uint32_t doneMs = millis();
+        s_lastTrend24hAttemptMs = doneMs;
+        s_lastAnyKlineMs = doneMs;
       } else {
         KlineInterval order[TF_COUNT] = {
           g_config.klineInterval, TF_1D, TF_1W, TF_1M
@@ -729,16 +736,17 @@ static void networkTask(void* /*param*/) {
             need = !slot.valid || ((now - slot.fetchedMs) > klineTtlMs((KlineInterval)idx));
             xSemaphoreGive(g_marketMutex);
           }
-          if (need && (s_lastTfAttemptMs[idx] == 0 || (now - s_lastTfAttemptMs[idx]) > 6000)) {
+          if (need && (s_lastTfAttemptMs[idx] == 0 || (now - s_lastTfAttemptMs[idx]) > 15000)) {
             targetIdx = idx;
             break;
           }
         }
         if (targetIdx >= 0) {
-          s_lastTfAttemptMs[targetIdx] = now;
           Diag::setNetStage(Diag::NET_HTTP_KLINE);
           fetchKlinesWithFallback(s_currentFeed, (KlineInterval)targetIdx);
-          s_lastAnyKlineMs = millis();
+          uint32_t doneMs = millis();
+          s_lastTfAttemptMs[targetIdx] = doneMs;
+          s_lastAnyKlineMs = doneMs;
         }
       }
     }

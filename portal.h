@@ -410,6 +410,9 @@ static void handleDiagJson() {
   bool wsUp = false;
   char srcBuf[8] = "---";
   MarketEngine::getDiagnostics(wsUp, srcBuf, sizeof(srcBuf));
+  uint8_t trendPts = 0;
+  uint8_t klineCounts[TF_COUNT] = {0, 0, 0, 0};
+  MarketEngine::getCacheDiagnostics(trendPts, klineCounts);
   const Diag::CoreDumpInfo& cd = Diag::getCoreDumpInfo();
 
   String out;
@@ -440,6 +443,12 @@ static void handleDiagJson() {
   out += ",\"failovers\":" + String((unsigned long)live.failovers);
   out += ",\"loopStage\":\"" + jsonEscape(Diag::loopStageLabel(live.loopStage)) + "\"";
   out += ",\"netStage\":\"" + jsonEscape(Diag::netStageLabel(live.netStage)) + "\"";
+  out += "},\"cache\":{";
+  out += "\"trend24h\":" + String(trendPts);
+  out += ",\"k1d\":" + String(klineCounts[TF_1D]);
+  out += ",\"k1w\":" + String(klineCounts[TF_1W]);
+  out += ",\"k1m\":" + String(klineCounts[TF_1M]);
+  out += ",\"k1y\":" + String(klineCounts[TF_1Y]);
   out += "},\"coredump\":{";
   out += "\"valid\":" + String(cd.valid ? "true" : "false");
   out += ",\"matchesCurrentApp\":" + String(cd.matchesCurrentApp ? "true" : "false");
