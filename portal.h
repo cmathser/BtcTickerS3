@@ -5,7 +5,9 @@
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <esp_timer.h>
+#include <time.h>
 #include "config.h"
+#include "diag.h"
 #include "storage.h"
 #include "display_driver.h"
 #include "market_data.h"
@@ -41,6 +43,44 @@ static String htmlEscape(const String& s) {
   return out;
 }
 
+static String jsonEscape(const char* s) {
+  String out;
+  if (!s) return out;
+  out.reserve(strlen(s) + 4);
+  for (size_t i = 0; s[i] != '\0'; ++i) {
+    char c = s[i];
+    if (c == '\\') out += "\\\\";
+    else if (c == '"') out += "\\\"";
+    else if (c == '\n') out += "\\n";
+    else if (c == '\r') out += "\\r";
+    else if ((uint8_t)c >= 0x20) out += c;
+  }
+  return out;
+}
+
+static void formatUptime(uint32_t sec, char* out, size_t len) {
+  uint32_t d = sec / 86400UL;
+  uint32_t h = (sec % 86400UL) / 3600UL;
+  uint32_t m = (sec % 3600UL) / 60UL;
+  uint32_t s = sec % 60UL;
+  if (d > 0) {
+    snprintf(out, len, "%lud %02lu:%02lu:%02lu", (unsigned long)d, (unsigned long)h, (unsigned long)m, (unsigned long)s);
+  } else {
+    snprintf(out, len, "%02lu:%02lu:%02lu", (unsigned long)h, (unsigned long)m, (unsigned long)s);
+  }
+}
+
+static void formatEpochShort(int64_t epoch, int8_t tzHours, char* out, size_t len) {
+  if (epoch <= 1700000000LL) {
+    snprintf(out, len, "--");
+    return;
+  }
+  time_t shifted = (time_t)(epoch + (int64_t)tzHours * 3600LL);
+  struct tm t;
+  gmtime_r(&shifted, &t);
+  snprintf(out, len, "%02d-%02d %02d:%02d", t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min);
+}
+
 static String buildConfigPage() {
   double curPrice = 0.0;
   bool hasPrice = MarketEngine::getLatestPrice(curPrice);
@@ -58,7 +98,7 @@ static String buildConfigPage() {
   }
 
   String page;
-  page.reserve(6200);
+  page.reserve(10500);
   page += F(
     "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='UTF-8'>"
     "<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1'>"
@@ -73,6 +113,15 @@ static String buildConfigPage() {
     ".diag-title{font-size:12px;color:#848E9C;margin-bottom:10px;font-weight:600;letter-spacing:.3px}"
     ".diag-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px 12px;font-size:12px}"
     ".diag-k{color:#848E9C;display:block;font-size:11px}.diag-v{color:#EAECEF;font-weight:600}"
+    ".cd-box{background:#0B0E11;border:1px solid #2B3139;border-radius:10px;padding:10px;font-size:12px;line-height:1.6;margin-bottom:10px}"
+    ".cd-warn{border-color:#F6465D}.cd-ok{color:#0ECB81}.cd-err{color:#F6465D}.mono{font-family:ui-monospace,Menlo,monospace;font-size:11px;word-break:break-all}"
+    ".tbl-wrap{overflow-x:auto;margin-bottom:10px}"
+    "table.hist{width:100%;border-collapse:collapse;font-size:11px;white-space:nowrap}"
+    "table.hist th,table.hist td{padding:5px 6px;border-bottom:1px solid #2B3139;text-align:left}"
+    "table.hist th{color:#848E9C;font-weight:600}"
+    ".diag-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap}"
+    ".diag-link{font-size:12px;color:#F7931A;text-decoration:none;padding:6px 10px;border:1px solid #2B3139;border-radius:8px;background:#0B0E11}"
+    ".btn-clear{font-size:12px;color:#F6465D;background:transparent;border:1px solid #F6465D;border-radius:8px;padding:6px 10px;cursor:pointer}"
     "label{display:block;font-size:13px;color:#B7BDC6;margin:12px 0 6px}"
     "label:first-child{margin-top:0}"
     "input[type=text],input[type=password],select{width:100%;padding:11px 12px;border-radius:10px;"
@@ -97,32 +146,98 @@ static String buildConfigPage() {
     "<div class='sub'>"
   );
   page += htmlEscape(statusLine);
-  uint64_t upSec = (uint64_t)(esp_timer_get_time() / 1000000ULL);
-  uint32_t upDays = (uint32_t)(upSec / 86400ULL);
-  uint32_t upH = (uint32_t)((upSec % 86400ULL) / 3600ULL);
-  uint32_t upM = (uint32_t)((upSec % 3600ULL) / 60ULL);
-  uint32_t upS = (uint32_t)(upSec % 60ULL);
+
+  Diag::LiveTelemetry live;
+  Diag::getLiveTelemetry(live);
   char upBuf[32];
-  if (upDays > 0) {
-    snprintf(upBuf, sizeof(upBuf), "%ud %02u:%02u:%02u", upDays, upH, upM, upS);
-  } else {
-    snprintf(upBuf, sizeof(upBuf), "%02u:%02u:%02u", upH, upM, upS);
-  }
+  formatUptime(live.uptimeSec, upBuf, sizeof(upBuf));
+
   bool wsUp = false;
   char srcBuf[8] = "---";
   MarketEngine::getDiagnostics(wsUp, srcBuf, sizeof(srcBuf));
-  String feedStatus = wsUp ? ("WebSocket 实时 (" + String(srcBuf) + ")") : ("REST 轮询 (" + String(srcBuf) + ")");
-  String wifiDiag = (WiFi.status() == WL_CONNECTED) ? (String(WiFi.RSSI()) + " dBm") : "未连接";
+  String feedStatus = wsUp ? ("WebSocket (" + String(srcBuf) + ")") : ("REST (" + String(srcBuf) + ")");
+  String wifiDiag = (WiFi.status() == WL_CONNECTED)
+      ? (String(WiFi.RSSI()) + " dBm / 断 " + String((unsigned long)live.wifiDrops))
+      : ("未连接 / 断 " + String((unsigned long)live.wifiDrops));
 
   page += F("</div></div></div><div class='card'><div class='diag-title'>系统运行状态</div><div class='diag-grid'>");
   page += "<div><span class='diag-k'>已运行时长</span><span class='diag-v'>" + String(upBuf) + "</span></div>";
-  page += "<div><span class='diag-k'>上次重启原因</span><span class='diag-v'>" + htmlEscape(resetReasonLabel(esp_reset_reason())) + "</span></div>";
-  page += "<div><span class='diag-k'>内部堆内存 (可用/最低)</span><span class='diag-v'>" + String(ESP.getFreeHeap() / 1024) + " / " + String(ESP.getMinFreeHeap() / 1024) + " KB</span></div>";
-  page += "<div><span class='diag-k'>PSRAM (可用/总计)</span><span class='diag-v'>" + String((unsigned)(getPsramFreeBytes() / 1024)) + " / " + String((unsigned)(getPsramTotalBytes() / 1024)) + " KB</span></div>";
-  page += "<div><span class='diag-k'>Wi-Fi 信号</span><span class='diag-v'>" + htmlEscape(wifiDiag) + "</span></div>";
-  page += "<div><span class='diag-k'>行情通道</span><span class='diag-v'>" + htmlEscape(feedStatus) + "</span></div>";
+  page += "<div><span class='diag-k'>累计启动次数</span><span class='diag-v'>#" + String((unsigned long)live.bootSeq) + "</span></div>";
+  page += "<div><span class='diag-k'>上次重启原因</span><span class='diag-v'>" + htmlEscape(resetReasonLabel((esp_reset_reason_t)live.resetReason)) + "</span></div>";
+  page += "<div><span class='diag-k'>内部堆 (可用/最低/最大块)</span><span class='diag-v'>" + String(live.curHeapKB) + " / " + String(live.minHeapKB) + " / " + String(live.curBlockKB) + " KB</span></div>";
+  page += "<div><span class='diag-k'>PSRAM (可用/总计)</span><span class='diag-v'>" + String(live.psramFreeKB) + " / " + String(live.psramTotalKB) + " KB</span></div>";
+  page += "<div><span class='diag-k'>任务栈最小余量 (loop/net)</span><span class='diag-v'>" + String(live.loopStackMinB) + " / " + String(live.netStackMinB) + " B</span></div>";
+  page += "<div><span class='diag-k'>Wi-Fi 信号 / 断连</span><span class='diag-v'>" + htmlEscape(wifiDiag) + "</span></div>";
+  page += "<div><span class='diag-k'>行情通道 / 异常</span><span class='diag-v'>" + htmlEscape(feedStatus) + " · S" + String((unsigned long)live.wsDrops) + "/H" + String((unsigned long)live.httpFails) + "</span></div>";
+  page += F("</div></div>");
+
+  // CoreDump & Reboot History Card
+  const Diag::CoreDumpInfo& cd = Diag::getCoreDumpInfo();
+  page += F("<div class='card'><div class='diag-title'>崩溃转储与重启历史</div>");
+  if (cd.valid) {
+    char causeBuf[24];
+    char hexBuf[16];
+    page += F("<div class='cd-box cd-warn'><div class='cd-err' style='font-weight:700;margin-bottom:4px'>检测到 Flash CoreDump</div>");
+    page += "<div>任务: <b>" + htmlEscape(cd.excTask) + "</b> · 原因: <b>" +
+            htmlEscape(Diag::excCauseLabel(cd.excCause, causeBuf, sizeof(causeBuf))) +
+            "</b> (0x" + String(cd.excCause, HEX) + ")</div>";
+    snprintf(hexBuf, sizeof(hexBuf), "0x%08lX", (unsigned long)cd.excPc);
+    page += "<div class='mono'>PC: " + String(hexBuf);
+    snprintf(hexBuf, sizeof(hexBuf), "0x%08lX", (unsigned long)cd.excVaddr);
+    page += " · VAddr: " + String(hexBuf) + "</div>";
+    if (cd.btDepth > 0) {
+      page += F("<div class='mono'>BT:");
+      for (uint8_t i = 0; i < cd.btDepth; ++i) {
+        snprintf(hexBuf, sizeof(hexBuf), " 0x%08lX", (unsigned long)cd.bt[i]);
+        page += String(hexBuf);
+      }
+      page += F("</div>");
+    }
+    page += "<div class='mono'>ELF: " + htmlEscape(cd.elfSha) + " (" +
+            (cd.matchesCurrentApp ? "当前固件" : "旧版本固件") + ") · 当前: " +
+            htmlEscape(cd.curElfSha) + "</div></div>";
+  } else {
+    page += F("<div class='cd-box'><span class='cd-ok'>无崩溃转储</span></div>");
+  }
+
+  uint8_t hCnt = Diag::getHistoryCount();
+  if (hCnt > 0) {
+    page += F("<div class='tbl-wrap'><table class='hist'><thead><tr>"
+              "<th>#</th><th>原因</th><th>上次运行时长</th><th>上次时间</th><th>最低堆/块</th><th>W/S/H</th>"
+              "</tr></thead><tbody>");
+    for (uint8_t i = 0; i < hCnt; ++i) {
+      const Diag::BootRecord* r = Diag::getHistory(i);
+      if (!r || r->bootSeq == 0) continue;
+      char rUp[24], rTime[20];
+      if (r->hadPrevRtc) {
+        formatUptime(r->prevUptimeSec, rUp, sizeof(rUp));
+        formatEpochShort(r->prevEpoch, g_config.tzOffsetHours, rTime, sizeof(rTime));
+      } else {
+        snprintf(rUp, sizeof(rUp), "--");
+        snprintf(rTime, sizeof(rTime), "--");
+      }
+      page += "<tr><td>" + String((unsigned long)r->bootSeq) + "</td>";
+      page += "<td>" + htmlEscape(Diag::resetReasonShort(r->resetReason)) + (r->hasCoreDump ? "*" : "") + "</td>";
+      page += "<td>" + String(rUp) + "</td>";
+      page += "<td>" + String(rTime) + "</td>";
+      if (r->hadPrevRtc) {
+        page += "<td>" + String(r->prevMinHeapKB) + "/" + String(r->prevMinBlockKB) + "K</td>";
+        page += "<td>" + String(r->prevWifiDrops) + "/" + String(r->prevWsDrops) + "/" + String(r->prevHttpFails) + "</td>";
+      } else {
+        page += "<td>--</td><td>--</td>";
+      }
+      page += "</tr>";
+    }
+    page += F("</tbody></table></div>");
+  }
+
   page += F(
-    "</div></div><form method='POST' action='/save'>"
+    "<div class='diag-actions'>"
+    "<a class='diag-link' href='/diag.json'>查看完整 JSON 诊断</a>"
+    "<form method='POST' action='/clear-diag' style='margin:0' onsubmit='return confirm(\"清除重启历史与 Flash CoreDump？\")'>"
+    "<button type='submit' class='btn-clear'>清除重启历史与旧 CoreDump</button></form>"
+    "</div></div>"
+    "<form method='POST' action='/save'>"
     "<div class='card'><label>Wi-Fi 名称 (SSID)</label>"
     "<div class='row'><input type='text' id='ssid' name='ssid' placeholder='输入或扫描 Wi-Fi' value='"
   );
@@ -289,6 +404,118 @@ static void handleSave() {
   }
 }
 
+static void handleDiagJson() {
+  Diag::LiveTelemetry live;
+  Diag::getLiveTelemetry(live);
+  bool wsUp = false;
+  char srcBuf[8] = "---";
+  MarketEngine::getDiagnostics(wsUp, srcBuf, sizeof(srcBuf));
+  const Diag::CoreDumpInfo& cd = Diag::getCoreDumpInfo();
+
+  String out;
+  out.reserve(3072);
+  char hexBuf[16];
+  char causeBuf[24];
+
+  out += "{\"live\":{";
+  out += "\"bootSeq\":" + String((unsigned long)live.bootSeq);
+  out += ",\"uptimeSec\":" + String((unsigned long)live.uptimeSec);
+  out += ",\"resetReason\":\"" + jsonEscape(Diag::resetReasonShort(live.resetReason)) + "\"";
+  out += ",\"resetReasonCode\":" + String(live.resetReason);
+  out += ",\"curHeapKB\":" + String(live.curHeapKB);
+  out += ",\"minHeapKB\":" + String(live.minHeapKB);
+  out += ",\"curBlockKB\":" + String(live.curBlockKB);
+  out += ",\"minBlockKB\":" + String(live.minBlockKB);
+  out += ",\"psramFreeKB\":" + String(live.psramFreeKB);
+  out += ",\"psramTotalKB\":" + String(live.psramTotalKB);
+  out += ",\"loopStackMinB\":" + String(live.loopStackMinB);
+  out += ",\"netStackMinB\":" + String(live.netStackMinB);
+  out += ",\"wifiConnected\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false");
+  out += ",\"rssi\":" + String(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : -100);
+  out += ",\"wsConnected\":" + String(wsUp ? "true" : "false");
+  out += ",\"activeSource\":\"" + jsonEscape(srcBuf) + "\"";
+  out += ",\"wifiDrops\":" + String((unsigned long)live.wifiDrops);
+  out += ",\"wsDrops\":" + String((unsigned long)live.wsDrops);
+  out += ",\"httpFails\":" + String((unsigned long)live.httpFails);
+  out += ",\"failovers\":" + String((unsigned long)live.failovers);
+  out += ",\"loopStage\":\"" + jsonEscape(Diag::loopStageLabel(live.loopStage)) + "\"";
+  out += ",\"netStage\":\"" + jsonEscape(Diag::netStageLabel(live.netStage)) + "\"";
+  out += "},\"coredump\":{";
+  out += "\"valid\":" + String(cd.valid ? "true" : "false");
+  out += ",\"matchesCurrentApp\":" + String(cd.matchesCurrentApp ? "true" : "false");
+  out += ",\"curElfSha\":\"" + jsonEscape(cd.curElfSha) + "\"";
+  if (cd.valid) {
+    out += ",\"excTask\":\"" + jsonEscape(cd.excTask) + "\"";
+    out += ",\"excCause\":\"" + jsonEscape(Diag::excCauseLabel(cd.excCause, causeBuf, sizeof(causeBuf))) + "\"";
+    snprintf(hexBuf, sizeof(hexBuf), "0x%lX", (unsigned long)cd.excCause);
+    out += ",\"excCauseHex\":\"" + String(hexBuf) + "\"";
+    snprintf(hexBuf, sizeof(hexBuf), "0x%08lX", (unsigned long)cd.excPc);
+    out += ",\"excPc\":\"" + String(hexBuf) + "\"";
+    snprintf(hexBuf, sizeof(hexBuf), "0x%08lX", (unsigned long)cd.excVaddr);
+    out += ",\"excVaddr\":\"" + String(hexBuf) + "\"";
+    out += ",\"elfSha\":\"" + jsonEscape(cd.elfSha) + "\"";
+    out += ",\"bt\":[";
+    for (uint8_t i = 0; i < cd.btDepth; ++i) {
+      if (i > 0) out += ",";
+      snprintf(hexBuf, sizeof(hexBuf), "0x%08lX", (unsigned long)cd.bt[i]);
+      out += "\"" + String(hexBuf) + "\"";
+    }
+    out += "]";
+  }
+  out += "},\"history\":[";
+  uint8_t hCnt = Diag::getHistoryCount();
+  bool first = true;
+  for (uint8_t i = 0; i < hCnt; ++i) {
+    const Diag::BootRecord* r = Diag::getHistory(i);
+    if (!r || r->bootSeq == 0) continue;
+    if (!first) out += ",";
+    first = false;
+    out += "{\"bootSeq\":" + String((unsigned long)r->bootSeq);
+    out += ",\"resetReason\":\"" + jsonEscape(Diag::resetReasonShort(r->resetReason)) + "\"";
+    out += ",\"hadPrevRtc\":" + String(r->hadPrevRtc ? "true" : "false");
+    if (r->hadPrevRtc) {
+      out += ",\"prevView\":\"" + jsonEscape(viewLabel((ViewMode)r->prevView)) + "\"";
+      out += ",\"prevLoopStage\":\"" + jsonEscape(Diag::loopStageLabel(r->prevLoopStage)) + "\"";
+      out += ",\"prevNetStage\":\"" + jsonEscape(Diag::netStageLabel(r->prevNetStage)) + "\"";
+      out += ",\"prevUptimeSec\":" + String((unsigned long)r->prevUptimeSec);
+      out += ",\"prevEpoch\":" + String((long long)r->prevEpoch);
+      out += ",\"prevMinHeapKB\":" + String(r->prevMinHeapKB);
+      out += ",\"prevMinBlockKB\":" + String(r->prevMinBlockKB);
+      out += ",\"prevLoopStkB\":" + String(r->prevLoopStkB);
+      out += ",\"prevNetStkB\":" + String(r->prevNetStkB);
+      out += ",\"prevWifiDrops\":" + String(r->prevWifiDrops);
+      out += ",\"prevWsDrops\":" + String(r->prevWsDrops);
+      out += ",\"prevHttpFails\":" + String(r->prevHttpFails);
+      out += ",\"prevFailovers\":" + String(r->prevFailovers);
+    }
+    out += ",\"hasCoreDump\":" + String(r->hasCoreDump ? "true" : "false");
+    if (r->hasCoreDump) {
+      out += ",\"cdExcCause\":\"" + jsonEscape(Diag::excCauseLabel(r->cdExcCause, causeBuf, sizeof(causeBuf))) + "\"";
+      snprintf(hexBuf, sizeof(hexBuf), "0x%08lX", (unsigned long)r->cdPc);
+      out += ",\"cdPc\":\"" + String(hexBuf) + "\"";
+      out += ",\"cdTask\":\"" + jsonEscape(r->cdTask) + "\"";
+    }
+    out += "}";
+  }
+  out += "]}";
+
+  s_server.sendHeader("Cache-Control", "no-store");
+  s_server.send(200, "application/json; charset=utf-8", out);
+}
+
+static void handleClearDiag() {
+  Diag::clearHistoryAndCoreDump();
+  s_toastFromPortal = "DIAG CLEARED";
+  s_server.send(200, "text/html; charset=utf-8",
+                "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='UTF-8'>"
+                "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                "<style>body{background:#0B0E11;color:#EAECEF;font-family:sans-serif;text-align:center;padding:40px 20px}"
+                ".box{max-width:360px;margin:0 auto;background:#161A21;border:1px solid #2B3139;border-radius:14px;padding:24px}"
+                "h2{color:#0ECB81;margin-top:0}a{display:inline-block;margin-top:16px;color:#F7931A;text-decoration:none}</style></head>"
+                "<body><div class='box'><h2>已清除诊断记录</h2>"
+                "<p>重启历史与 Flash CoreDump 已清空。</p><a href='/'>返回设置页</a></div></body></html>");
+}
+
 static void handleResetWifi() {
   Storage::clearWifiConfig(g_config);
   s_server.send(200, "text/html; charset=utf-8",
@@ -302,6 +529,8 @@ static void registerRoutes() {
   s_server.on("/", HTTP_GET, handleRoot);
   s_server.on("/scan", HTTP_GET, handleScan);
   s_server.on("/save", HTTP_POST, handleSave);
+  s_server.on("/diag.json", HTTP_GET, handleDiagJson);
+  s_server.on("/clear-diag", HTTP_POST, handleClearDiag);
   s_server.on("/reset-wifi", HTTP_POST, handleResetWifi);
 
   // Captive portal probe endpoints for iOS, Android, Windows

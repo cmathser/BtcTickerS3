@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include "config.h"
+#include "diag.h"
 #include "display_driver.h"
 #include "storage.h"
 #include "buttons.h"
@@ -18,9 +19,11 @@ volatile bool     g_tzRefreshReq    = false;
 
 static ButtonManager s_buttons;
 static MarketData    s_uiSnap;
-static uint32_t      s_lastFrameMs    = 0;
-static bool          s_forceRedraw    = false;
-static uint32_t      s_brightSaveAtMs = 0;
+static TaskHandle_t  s_loopTaskHandle      = nullptr;
+static uint32_t      s_lastFrameMs         = 0;
+static uint32_t      s_lastRenderedMarketMs= 0;
+static bool          s_forceRedraw         = false;
+static uint32_t      s_brightSaveAtMs      = 0;
 
 static void handleButtons() {
   ButtonEvent evt = s_buttons.poll();
@@ -93,6 +96,9 @@ void setup() {
                 resetReasonLabel(esp_reset_reason()),
                 ESP.getFreeHeap(), (unsigned)getPsramFreeBytes(), (unsigned)getPsramTotalBytes());
 
+  s_loopTaskHandle = xTaskGetCurrentTaskHandle();
+  Diag::onBoot();
+
   g_marketMutex = xSemaphoreCreateMutex();
   Storage::loadConfig(g_config);
   s_buttons.begin();
@@ -112,7 +118,10 @@ void setup() {
 }
 
 void loop() {
+  Diag::setLoopStage(Diag::LOOP_BUTTONS);
   handleButtons();
+
+  Diag::setLoopStage(Diag::LOOP_PORTAL);
   Portal::tick();
 
   if (!Portal::isApRunning()) {
@@ -132,17 +141,30 @@ void loop() {
   }
 
   uint32_t now = millis();
-  if (s_forceRedraw || (now - s_lastFrameMs) >= 50) {  // Immediate on input or ~20 FPS
+  uint32_t mktMs = MarketEngine::getLastUpdateMs();
+  bool marketChanged = (mktMs != s_lastRenderedMarketMs);
+  bool fastMode = Portal::isApRunning() ||
+                  UiRenderer::isToastActive() ||
+                  (WiFi.status() != WL_CONNECTED) ||
+                  (s_uiSnap.lastTickDir != 0 && (now - s_uiSnap.lastTickMs) < 550);
+  uint32_t frameInterval = fastMode ? 50 : 250;
+
+  if (s_forceRedraw || marketChanged || (now - s_lastFrameMs) >= frameInterval) {
     s_forceRedraw = false;
     s_lastFrameMs = now;
+    s_lastRenderedMarketMs = mktMs;
+    Diag::setLoopStage(Diag::LOOP_UI_RENDER);
     MarketEngine::copyMarketSnapshot(s_uiSnap, g_config.klineInterval);
     UiRenderer::renderActiveView(s_uiSnap, g_config, Portal::isApRunning());
   }
 
   if (s_brightSaveAtMs != 0 && (int32_t)(millis() - s_brightSaveAtMs) >= 0) {
     s_brightSaveAtMs = 0;
+    Diag::setLoopStage(Diag::LOOP_NVS_SAVE);
     Storage::saveBrightness(g_config.brightness);
   }
 
+  Diag::tick(g_config.viewMode, s_loopTaskHandle, MarketEngine::getNetworkTaskHandle());
+  Diag::setLoopStage(Diag::LOOP_IDLE);
   delay(5);
 }

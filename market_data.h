@@ -8,6 +8,7 @@
 #include <WebSocketsClient.h>
 #include <time.h>
 #include "config.h"
+#include "diag.h"
 
 extern AppConfig         g_config;
 extern MarketData        g_market;
@@ -41,6 +42,7 @@ struct Trend24hSeries {
 constexpr uint32_t TREND_24H_TTL_MS = 300000UL;  // 5 minutes
 
 static WebSocketsClient s_ws;
+static TaskHandle_t     s_netTaskHandle             = nullptr;
 static ActiveFeed       s_currentFeed               = FEED_BINANCE;
 static bool             s_wsStarted                 = false;
 static uint8_t          s_wsFailCount               = 0;
@@ -120,6 +122,19 @@ inline void getDiagnostics(bool& wsUp, char* srcBuf, size_t srcLen) {
   }
 }
 
+inline TaskHandle_t getNetworkTaskHandle() {
+  return s_netTaskHandle;
+}
+
+inline uint32_t getLastUpdateMs() {
+  uint32_t ms = 0;
+  if (xSemaphoreTake(g_marketMutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+    ms = g_market.lastUpdateMs;
+    xSemaphoreGive(g_marketMutex);
+  }
+  return ms;
+}
+
 inline bool consumeWifiConnectedToast(char* outIp, size_t len) {
   if (!s_wifiToastPending) return false;
   s_wifiToastPending = false;
@@ -194,12 +209,14 @@ static bool httpsGetJson(const char* url, JsonDocument& doc, const JsonDocument*
   http.setTimeout(10000);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   if (!http.begin(client, url)) {
+    Diag::onHttpFail();
     return false;
   }
 
   int code = http.GET();
   if (code != HTTP_CODE_OK) {
     Serial.printf("[HTTP] GET %s -> %d\n", url, code);
+    Diag::onHttpFail();
     http.end();
     client.stop();
     return false;
@@ -210,6 +227,7 @@ static bool httpsGetJson(const char* url, JsonDocument& doc, const JsonDocument*
   client.stop();
   if (payload.isEmpty()) {
     Serial.printf("[HTTP] Empty body (%s) heap=%u\n", url, ESP.getFreeHeap());
+    Diag::onHttpFail();
     return false;
   }
 
@@ -219,6 +237,7 @@ static bool httpsGetJson(const char* url, JsonDocument& doc, const JsonDocument*
   if (err) {
     Serial.printf("[JSON] Parse error (%s, len=%u, heap=%u): %s\n",
                   url, payload.length(), ESP.getFreeHeap(), err.c_str());
+    Diag::onHttpFail();
     return false;
   }
   return true;
@@ -287,7 +306,7 @@ static void appendMonthlyToYearly(Candle* out, uint8_t& count, int& curYear,
 static bool fetchKlines(ActiveFeed feed, KlineInterval tf) {
   JsonDocument doc;
   JsonDocument filter;
-  Candle temp[MAX_CANDLES];
+  static Candle temp[MAX_CANDLES];
   uint8_t count = 0;
   int curYear = -1;
 
@@ -388,15 +407,17 @@ static bool fetchKlinesWithFallback(ActiveFeed primary, KlineInterval tf) {
 
 static bool fetchTrend24h(ActiveFeed feed) {
   JsonDocument doc;
+  JsonDocument filter;
   double temp[MAX_CANDLES];
   uint8_t count = 0;
 
   if (feed == FEED_BINANCE) {
+    filter[0][4] = true;
     char url[128];
     snprintf(url, sizeof(url),
              "https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=30m&limit=%u",
              MAX_CANDLES);
-    if (!httpsGetJson(url, doc)) return false;
+    if (!httpsGetJson(url, doc, &filter)) return false;
 
     JsonArray rows = doc.as<JsonArray>();
     if (rows.isNull() || rows.size() == 0) return false;
@@ -406,11 +427,12 @@ static bool fetchTrend24h(ActiveFeed feed) {
       if (c > 0.0) temp[count++] = c;
     }
   } else {
+    filter["data"][0][4] = true;
     char url[128];
     snprintf(url, sizeof(url),
              "https://www.okx.com/api/v5/market/candles?instId=BTC-USDT&bar=30m&limit=%u",
              MAX_CANDLES);
-    if (!httpsGetJson(url, doc)) return false;
+    if (!httpsGetJson(url, doc, &filter)) return false;
 
     JsonArray rows = doc["data"].as<JsonArray>();
     if (rows.isNull() || rows.size() == 0) return false;
@@ -451,6 +473,7 @@ static void onWsEvent(WStype_t type, uint8_t* payload, size_t length) {
   switch (type) {
     case WStype_DISCONNECTED:
       s_wsFailCount++;
+      Diag::onWsDisconnect();
       if (xSemaphoreTake(g_marketMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
         g_market.wsConnected = false;
         xSemaphoreGive(g_marketMutex);
@@ -521,6 +544,7 @@ static ActiveFeed resolvePreferredFeed() {
 }
 
 static void startWebSocket(ActiveFeed feed) {
+  Diag::setNetStage(Diag::NET_WS_START);
   if (s_wsStarted) {
     s_ws.disconnect();
     vTaskDelay(pdMS_TO_TICKS(80));
@@ -532,6 +556,7 @@ static void startWebSocket(ActiveFeed feed) {
     s_ws.beginSSL("data-stream.binance.vision", 443, "/ws/btcusdt@miniTicker", "", "");
     s_ws.enableHeartbeat(20000, 5000, 2);
   } else {
+    s_ws.enableHeartbeat(0, 0, 0);
     s_ws.beginSSL("ws.okx.com", 8443, "/ws/v5/public", "", "");
   }
   s_ws.onEvent(onWsEvent);
@@ -556,6 +581,7 @@ static void networkTask(void* /*param*/) {
 
   for (;;) {
     if (g_portalMode || g_config.wifiSsid.isEmpty()) {
+      Diag::setNetStage(Diag::NET_IDLE);
       stopWebSocket();
       wasConnected = false;
       vTaskDelay(pdMS_TO_TICKS(100));
@@ -564,12 +590,15 @@ static void networkTask(void* /*param*/) {
 
     wl_status_t st = WiFi.status();
     if (st != WL_CONNECTED) {
+      Diag::setNetStage(Diag::NET_WIFI_CONN);
       if (wasConnected) {
         wasConnected = false;
+        Diag::onWifiDisconnect();
         stopWebSocket();
       }
       uint32_t now = millis();
       if (s_lastWifiAttemptMs == 0 || (now - s_lastWifiAttemptMs) > 15000) {
+        WiFi.persistent(false);
         WiFi.mode(WIFI_STA);
         WiFi.setSleep(false);
         WiFi.begin(g_config.wifiSsid.c_str(), g_config.wifiPass.c_str());
@@ -589,6 +618,7 @@ static void networkTask(void* /*param*/) {
 
       configureNtp(g_config.tzOffsetHours);
       ActiveFeed initFeed = resolvePreferredFeed();
+      Diag::setNetStage(Diag::NET_HTTP_TICKER);
       if (!fetchRestTicker(initFeed) && g_config.exchangePref == EXCH_AUTO) {
         initFeed = (initFeed == FEED_BINANCE) ? FEED_OKX : FEED_BINANCE;
         fetchRestTicker(initFeed);
@@ -613,7 +643,9 @@ static void networkTask(void* /*param*/) {
         xSemaphoreGive(g_marketMutex);
       }
       ActiveFeed nextFeed = resolvePreferredFeed();
+      Diag::setNetStage(Diag::NET_HTTP_TICKER);
       fetchRestTicker(nextFeed);
+      Diag::setNetStage(Diag::NET_HTTP_KLINE);
       fetchKlinesWithFallback(nextFeed, g_config.klineInterval);
       s_lastTfAttemptMs[(uint8_t)g_config.klineInterval] = millis();
       s_lastAnyKlineMs = millis();
@@ -623,11 +655,13 @@ static void networkTask(void* /*param*/) {
     if (g_klineRefreshReq) {
       g_klineRefreshReq = false;
       KlineInterval tf = g_config.klineInterval;
+      Diag::setNetStage(Diag::NET_HTTP_KLINE);
       fetchKlinesWithFallback(s_currentFeed, tf);
       s_lastTfAttemptMs[(uint8_t)tf] = millis();
       s_lastAnyKlineMs = millis();
     }
 
+    Diag::setNetStage(Diag::NET_WS_LOOP);
     s_ws.loop();
     uint32_t now = millis();
 
@@ -643,7 +677,9 @@ static void networkTask(void* /*param*/) {
       if (s_wsFailCount >= 3 || stale) {
         ActiveFeed alt = (s_currentFeed == FEED_BINANCE) ? FEED_OKX : FEED_BINANCE;
         Serial.printf("[WS] Failover to %s\n", alt == FEED_BINANCE ? "BN" : "OKX");
+        Diag::onFailover();
         s_lastTickRxMs = now;
+        Diag::setNetStage(Diag::NET_HTTP_TICKER);
         fetchRestTicker(alt);
         startWebSocket(alt);
       }
@@ -657,6 +693,7 @@ static void networkTask(void* /*param*/) {
     }
     if ((!wsUp || (now - s_lastTickRxMs) > 10000) && (now - s_lastRestPollMs) > 5000) {
       s_lastRestPollMs = now;
+      Diag::setNetStage(Diag::NET_HTTP_TICKER);
       if (!fetchRestTicker(s_currentFeed) && g_config.exchangePref == EXCH_AUTO) {
         ActiveFeed alt = (s_currentFeed == FEED_BINANCE) ? FEED_OKX : FEED_BINANCE;
         fetchRestTicker(alt);
@@ -672,6 +709,7 @@ static void networkTask(void* /*param*/) {
       }
       if (needTrend24h && (s_lastTrend24hAttemptMs == 0 || (now - s_lastTrend24hAttemptMs) > 6000)) {
         s_lastTrend24hAttemptMs = now;
+        Diag::setNetStage(Diag::NET_HTTP_TREND);
         fetchTrend24hWithFallback(s_currentFeed);
         s_lastAnyKlineMs = millis();
       } else {
@@ -698,18 +736,20 @@ static void networkTask(void* /*param*/) {
         }
         if (targetIdx >= 0) {
           s_lastTfAttemptMs[targetIdx] = now;
+          Diag::setNetStage(Diag::NET_HTTP_KLINE);
           fetchKlinesWithFallback(s_currentFeed, (KlineInterval)targetIdx);
           s_lastAnyKlineMs = millis();
         }
       }
     }
 
+    Diag::setNetStage(Diag::NET_IDLE);
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
 
 inline void startNetworkTask() {
-  xTaskCreatePinnedToCore(networkTask, "net_task", 12288, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(networkTask, "net_task", 12288, nullptr, 1, &s_netTaskHandle, 0);
 }
 
 }  // namespace MarketEngine

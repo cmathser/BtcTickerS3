@@ -17,6 +17,32 @@ inline void showToast(const char* msg, uint32_t durationMs = 1600) {
   s_toastUntilMs = millis() + durationMs;
 }
 
+inline bool isToastActive() {
+  return s_toastText[0] != '\0' && (int32_t)(millis() - s_toastUntilMs) < 0;
+}
+
+inline int getCachedRssi() {
+  static int      s_rssi     = -100;
+  static uint32_t s_lastRead = 0;
+  uint32_t now = millis();
+  if (s_lastRead == 0 || (now - s_lastRead) >= 2000) {
+    s_lastRead = now;
+    s_rssi = (WiFi.status() == WL_CONNECTED) ? WiFi.RSSI() : -100;
+  }
+  return s_rssi;
+}
+
+inline uint32_t getCachedBatMv() {
+  static uint32_t s_mv       = 0;
+  static uint32_t s_lastRead = 0;
+  uint32_t now = millis();
+  if (s_lastRead == 0 || (now - s_lastRead) >= 2000) {
+    s_lastRead = now;
+    s_mv = analogReadMilliVolts(PIN_BAT_VOLT) * 2;
+  }
+  return s_mv;
+}
+
 inline void formatWithCommas(long long whole, char* out, size_t len) {
   char raw[32];
   bool neg = (whole < 0);
@@ -116,7 +142,7 @@ inline void drawWifiBars(int x, int y, int rssi, bool connected) {
 }
 
 inline void drawBatteryOrUsb(int x, int y) {
-  uint32_t mv = analogReadMilliVolts(PIN_BAT_VOLT) * 2;
+  uint32_t mv = getCachedBatMv();
   bool onUsb = (mv > 4320 || mv < 2200);
   if (onUsb) {
     canvas.drawRoundRect(x, y + 1, 18, 9, 2, COL_MUTED);
@@ -179,7 +205,7 @@ inline void drawTopBar(const MarketData& snap, const AppConfig& cfg, bool showVi
   canvas.setTextColor(COL_SUBTEXT, COL_BG);
   canvas.drawString(hm, 271, 13);
 
-  drawWifiBars(277, 8, WiFi.RSSI(), WiFi.status() == WL_CONNECTED);
+  drawWifiBars(277, 8, getCachedRssi(), WiFi.status() == WL_CONNECTED);
   drawBatteryOrUsb(297, 8);
 }
 
@@ -605,7 +631,7 @@ static void renderMinimal(const MarketData& snap, const AppConfig& cfg) {
   canvas.setTextColor(COL_SUBTEXT, COL_CARD);
   canvas.drawString(snap.activeSource[0] ? snap.activeSource : "---", 176, 13);
 
-  drawWifiBars(277, 8, WiFi.RSSI(), WiFi.status() == WL_CONNECTED);
+  drawWifiBars(277, 8, getCachedRssi(), WiFi.status() == WL_CONNECTED);
   drawBatteryOrUsb(297, 8);
 
   if (!snap.hasData) {
